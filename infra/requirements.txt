@@ -1,0 +1,11 @@
+# Kafka Client (C-based for high performance)
+confluent-kafka==2.13.0
+
+# Wikipedia Stream Listener (Server-Sent Events)
+#sseclient-py==1.8.0
+
+# Environment Variable Management (For secure KAFKA_BROKER config)
+python-dotenv==1.0.1
+
+# HTTP client (Requirement for sseclient in some environments)
+requests==2.31.0

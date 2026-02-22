@@ -1,0 +1,363 @@
+================================================================================
+WIKIPEDIA INTELLIGENCE PIPELINE — FULL BUILD DOCUMENTATION
+================================================================================
+Project: Real-time Edit War Detection System
+Stack: Python, Kafka (KRaft), Apache Flink, PyFlink, Apache Iceberg, MinIO, Nessie
+Goal: Detect breaking news by identifying "Edit Wars" on Wikipedia in real time
+Target: Senior Data Engineering portfolio piece ($150-180K roles)
+================================================================================
+
+
+================================================================================
+SECTION 1: PROJECT ARCHITECTURE
+================================================================================
+
+Data Flow:
+  Wikipedia SSE Stream (free, 40 events/sec)
+       ↓
+  Python Producer (Docker)
+       ↓
+  Kafka topic: wiki-edits (KRaft mode, 3 partitions)
+       ↓
+  ┌────────────────────────────────────────┐
+  │            Apache Flink                │
+  │  Job 1: Edit War Detector (processor)  │
+  │  Job 2: Iceberg Sink (iceberg_sink)    │
+  └────────────────────────────────────────┘
+       ↓                    ↓
+  wiki-alerts topic    Iceberg tables
+  (Edit War alerts)    on MinIO/GCS
+       ↓                    ↓
+  [Phase 4]           Time travel queries
+  Vector DB + RAG      Schema evolution
+       ↓
+  [Phase 5]
+  Streamlit Dashboard
+
+Key Design Decisions:
+  - Partition key = page title (not username) so Flink sees all edits to the
+    same page on the same partition for correct stateful windowing
+  - KRaft mode (no Zookeeper) — modern Kafka architecture
+  - Nessie catalog for Iceberg — enables Git-like branching on data
+  - MinIO locally, GCS in production — same code, swap credentials only
+
+
+================================================================================
+SECTION 2: FINAL FILE STRUCTURE
+================================================================================
+
+wiki-stream-project/
+  infra/
+    docker-compose.yml      — All infrastructure services
+    Dockerfile              — Python producer image
+    flink.Dockerfile        — Flink + PyFlink + Iceberg image
+    requirements.txt        — Python dependencies for producer
+  producer/
+    producer.py             — Wikipedia SSE → Kafka producer
+  analytics/
+    processor.py            — Flink Edit War detector → wiki-alerts topic
+    iceberg_sink.py         — Flink raw edits → Iceberg on MinIO
+
+
+
+================================================================================
+SECTION 4: STEP-BY-STEP BUILD HISTORY
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+PHASE 0: Foundation — Wikipedia → Kafka Producer
+────────────────────────────────────────────────────────────────────────────────
+
+Step 1: Set up Docker Compose with Kafka
+  - Started with Zookeeper + Kafka setup (classic architecture)
+  - Discovered confluentinc/cp-kafka:latest had switched to KRaft mode
+  - Removed Zookeeper entirely, replaced with KRaft configuration
+  - Added KAFKA_PROCESS_ROLES, KAFKA_CONTROLLER_QUORUM_VOTERS, KAFKA_CLUSTER_ID
+
+Step 2: Configure dual Kafka listeners
+  - PLAINTEXT://kafka:29092    for Docker containers (internal)
+  - PLAINTEXT_HOST://localhost:9092  for laptop (external)
+  - Added KAFKA_LISTENERS, KAFKA_ADVERTISED_LISTENERS explicitly
+  - Rule: localhost:9092 = laptop, kafka:29092 = inside Docker
+
+Step 3: Fix Docker network isolation
+  - Discovered containers on separate networks could not resolve each other
+  - Added explicit wiki-network to docker-compose.yml
+  - Attached all services to the same network
+  - Confirmed all containers on same NetworkID via docker inspect
+
+Step 4: Write Python SSE producer
+  - Connected to https://stream.wikimedia.org/v2/stream/recentchange
+  - Used requests.get() with stream=True instead of sseclient library
+  - Parsed SSE lines manually: lines starting with 'data:' contain JSON
+  - Added User-Agent header (required by Wikimedia or requests get blocked)
+  - Set timeout=(10, None) — 10s connect, no read timeout for SSE streams
+  - Added PYTHONUNBUFFERED=1 to see print() output in docker logs
+  - Set partition key to page title (not username) for correct Flink windowing
+  - Added exponential backoff reconnection loop
+
+Step 5: Fix file structure for Docker build
+  - producer.py lived in producer/ folder, Dockerfile in infra/
+  - Docker build context was infra/ so it could not see producer.py
+  - Fixed by setting context: ../ in docker-compose.yml
+  - Updated Dockerfile COPY paths to COPY producer/producer.py
+
+Step 6: Add Kafka topic auto-creation
+  - Added kafka-init service that runs kafka-topics --create on startup
+  - Uses --if-not-exists flag so it is safe to run on every restart
+  - Created wiki-edits with 3 partitions for Flink parallelism
+
+Step 7: Add Kafka healthcheck
+  - Added healthcheck to Kafka using kafka-topics --list command
+  - Changed python-producer depends_on to condition: service_healthy
+  - Ensures producer never starts before Kafka is fully ready
+
+Verification:
+  docker logs infra-python-producer-1 --follow
+  → Jeanine (2018) -> Draft:Jamie Roy
+  → AnotherUser -> Another Page
+
+  docker exec infra-kafka-1 kafka-topics --bootstrap-server kafka:29092 --list
+  → wiki-edits
+
+
+────────────────────────────────────────────────────────────────────────────────
+PHASE 1: Flink — Edit War Detection
+────────────────────────────────────────────────────────────────────────────────
+
+Step 1: Build Flink image with Kafka connector
+  - Created flink.Dockerfile extending FROM flink:latest
+  - Downloaded flink-sql-connector-kafka-3.0.2-1.18.jar to /opt/flink/lib
+  - Added jobmanager and taskmanager services to docker-compose.yml
+
+Step 2: Test Flink SQL client manually
+  - Connected via: docker exec -it infra-jobmanager-1 ./bin/sql-client.sh
+  - Created wiki_stream table pointing at wiki-edits Kafka topic
+  - Used kafka:29092 (not localhost:9092) as bootstrap server
+  - Confirmed SELECT queries returned live Wikipedia edits
+
+Step 3: Write PyFlink analytics job (processor.py)
+  - Used PyFlink TableEnvironment in streaming mode
+  - Defined Kafka source table with PROCTIME() column for windowing
+  - Used HOP window function: 5 second slide, 1 minute window
+  - HAVING COUNT(*) > 1 filter to detect pages with multiple edits
+  - Initially used result_table.execute().print() as sink
+  - Discovered print() sink streams results back to submitting container
+  - Analytics container exits after job submission so results disappeared
+
+Step 4: Switch to Kafka sink for alerts
+  - Replaced print() sink with wiki-alerts Kafka topic sink
+  - Used INSERT INTO ... SELECT pattern instead of execute().print()
+  - Added wiki-alerts topic to kafka-init service
+  - Results now persist in Kafka regardless of analytics container state
+
+Step 5: Add analytics service to docker-compose.yml
+  - Built analytics container from flink.Dockerfile (same image as cluster)
+  - Mounted ../analytics:/analytics volume for live code editing
+  - Command submits PyFlink job to jobmanager:8081 via flink run --python
+
+Verification:
+  docker exec infra-kafka-1 kafka-console-consumer \
+    --bootstrap-server localhost:9092 \
+    --topic wiki-alerts \
+    --from-beginning
+  → {"title":"Gaza Strip","edit_count":3,"window_start":"...","window_end":"..."}
+
+  Flink UI at http://localhost:8081 shows job RUNNING with 2 tasks
+
+
+────────────────────────────────────────────────────────────────────────────────
+PHASE 2: Iceberg — Lakehouse Storage (Current Phase)
+────────────────────────────────────────────────────────────────────────────────
+
+Step 1: Add MinIO to docker-compose.yml
+  - MinIO is S3-compatible object storage, runs locally in Docker
+  - Exposes port 9000 (S3 API) and 9001 (web console)
+  - Added minio-init service to create the warehouse bucket on startup
+  - MinIO console accessible at http://localhost:9001 (minioadmin/minioadmin)
+
+Step 2: Add Nessie catalog to docker-compose.yml
+  - Nessie is the Iceberg catalog — tracks table metadata and file locations
+  - Think of it as Git for data: supports branches, tags, commits
+  - Runs with IN_MEMORY store for local dev (use persistent store for prod)
+  - Accessible at http://localhost:19120
+
+Step 3: Add Iceberg JARs to flink.Dockerfile
+  - iceberg-flink-runtime-1.18-1.4.3.jar — core Iceberg Flink integration
+  - flink-s3-fs-hadoop-1.18.1.jar — S3/MinIO file I/O
+  - nessie-flink-1.18-runtime-0.76.3.jar — Nessie catalog connector
+
+Step 4: Write iceberg_sink.py
+  - Creates Nessie catalog pointing at MinIO warehouse bucket
+  - Creates wiki database and raw_edits table if they don't exist
+  - Reads from wiki-edits Kafka topic (earliest-offset to capture history)
+  - Writes all raw edits to Iceberg, partitioned by server_name (language)
+  - Runs as a second Flink job alongside the Edit War detector
+
+Step 5: Analytics container runs both jobs
+  - processor.py (Edit War detector) submitted in background (&)
+  - iceberg_sink.py (Iceberg writer) submitted in foreground
+  - Both jobs visible in Flink UI at http://localhost:8081
+
+Verification:
+  MinIO console at http://localhost:9001
+  → warehouse/wiki/raw_edits/ contains Iceberg data files and metadata
+
+  Time travel query (run in Flink SQL client):
+  SELECT * FROM nessie_catalog.wiki.raw_edits
+  FOR SYSTEM_TIME AS OF TIMESTAMP '2026-02-22 20:00:00'
+  WHERE title = 'Gaza Strip';
+
+
+================================================================================
+SECTION 5: GCS MIGRATION GUIDE (When Ready)
+================================================================================
+
+When moving from MinIO to GCS, only the catalog configuration changes.
+All Flink jobs and Iceberg table DDL stay identical.
+
+In iceberg_sink.py, replace the catalog WITH block:
+
+  Current (MinIO):
+    's3.endpoint'          = 'http://minio:9000',
+    's3.access-key-id'     = 'minioadmin',
+    's3.secret-access-key' = 'minioadmin',
+    's3.path-style-access' = 'true',
+    'warehouse'            = 's3://warehouse/'
+
+  Replace with (GCS):
+    'warehouse'            = 'gs://your-bucket-name/warehouse/',
+    'io-impl'              = 'org.apache.iceberg.gcp.gcs.GCSFileIO',
+    'gcs.project-id'       = 'your-gcp-project-id',
+    'gcs.service-account-key-file' = '/secrets/gcs-key.json'
+
+  Also remove MinIO and minio-init from docker-compose.yml.
+  Mount your GCS service account key file as a Docker volume.
+
+This portability is exactly why Iceberg + Nessie is used in production —
+you can develop locally for free and deploy to cloud without rewriting jobs.
+
+
+================================================================================
+SECTION 6: USEFUL COMMANDS
+================================================================================
+
+Start everything:
+  docker compose up -d
+
+Stop everything:
+  docker compose down
+
+Wipe all data (fresh start):
+  docker compose down -v
+
+Rebuild specific service:
+  docker compose build --no-cache python-producer
+  docker compose build --no-cache analytics
+
+Rebuild everything:
+  docker compose build --no-cache
+
+Check logs:
+  docker logs infra-python-producer-1 --follow
+  docker logs infra-analytics-1 --follow
+  docker logs infra-taskmanager-1 --follow
+  docker logs infra-kafka-1 --tail 30
+
+Verify Kafka topics exist:
+  docker exec infra-kafka-1 kafka-topics --bootstrap-server kafka:29092 --list
+
+Consume wiki-edits (raw):
+  docker exec infra-kafka-1 kafka-console-consumer \
+    --bootstrap-server localhost:9092 \
+    --topic wiki-edits \
+    --from-beginning \
+    --max-messages 5
+
+Consume wiki-alerts (Edit War detections):
+  docker exec infra-kafka-1 kafka-console-consumer \
+    --bootstrap-server localhost:9092 \
+    --topic wiki-alerts \
+    --from-beginning
+
+Check container health:
+  docker inspect infra-kafka-1 --format "{{json .State.Health.Status}}"
+
+Open Flink SQL client:
+  docker exec -it infra-jobmanager-1 ./bin/sql-client.sh
+
+Check which network containers are on (Windows):
+  docker inspect infra-kafka-1 --format "{{json .NetworkSettings.Networks}}"
+
+Web UIs:
+  Flink:  http://localhost:8081
+  MinIO:  http://localhost:9001  (minioadmin / minioadmin)
+  Nessie: http://localhost:19120/api/v1/trees
+
+
+================================================================================
+SECTION 7: WHAT'S NEXT
+================================================================================
+
+Phase 3 — Vector DB + RAG
+  When Flink detects an Edit War (wiki-alerts), take the edit comment field,
+  embed it using sentence-transformers/all-MiniLM-L6-v2, store in Milvus.
+  Semantic query: "What topics are people fighting about right now?"
+  RAG layer: Pass edit comment clusters to LLM for plain English summaries.
+
+  New services to add: Milvus (vector DB)
+  New file: analytics/vector_sink.py
+
+Phase 4 — Streamlit Dashboard
+  Three panels:
+    1. Live world map of edit origins (using meta.domain geolocation)
+    2. Leaderboard of most contested pages right now
+    3. RAG-generated summaries of active disputes
+
+  Deploy on Cloud Run for public URL (resume/portfolio link).
+  Write Medium post: "How I Built a Real-Time Edit War Detector"
+
+Estimated completion at 5-7 hrs/week: June-July 2026
+Target companies: Optum, Tempus, Epic Systems, Veeva Systems
+Target salary: $150-180K senior Data Engineering roles
+
+
+================================================================================
+SECTION 8: KEY CONCEPTS FOR INTERVIEWS
+================================================================================
+
+Kafka Partition Key Strategy:
+  "I partitioned by page title so all edits to the same Wikipedia article
+  land on the same Kafka partition. This ensures Flink's stateful windowing
+  operator sees the complete edit history for each page. In healthcare, the
+  equivalent pattern is partitioning by patient_id so downstream processors
+  see every event for a given patient in order."
+
+Flink Windowing:
+  "I used HOP (sliding) windows rather than TUMBLE (fixed) windows because
+  a burst of edits that spans a window boundary should still be detectable.
+  A 5-second slide with a 1-minute window means every page is evaluated
+  12 times per minute, catching edit wars that start at any point."
+
+Iceberg Time Travel:
+  "Iceberg maintains a snapshot history of every write. I can query how
+  the Gaza Strip article looked at 2:00 PM versus 2:05 PM during a breaking
+  news event. In healthcare, this is the HIPAA audit trail pattern — proving
+  exactly what a patient record contained at the time a clinical decision
+  was made."
+
+KRaft vs Zookeeper:
+  "I removed Zookeeper entirely and ran Kafka in KRaft mode. This eliminates
+  a separate coordination service, simplifies operations, and is the
+  direction the entire Kafka ecosystem is moving. One fewer thing to fail
+  in production."
+
+Nessie Catalog:
+  "Nessie gives Iceberg Git-like semantics — branches, commits, tags.
+  In production this means you can run a data pipeline on a branch, validate
+  the output, and merge to main without affecting live queries. It is the
+  foundation for safe schema evolution."
+
+================================================================================
+END OF DOCUMENT
+================================================================================

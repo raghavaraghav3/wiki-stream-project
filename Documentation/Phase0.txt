@@ -1,0 +1,495 @@
+================================================================================
+WIKIPEDIA INTELLIGENCE PIPELINE — ISSUES FACED AND RESOLUTIONS
+================================================================================
+
+
+================================================================================
+ISSUE 1: Zookeeper Removed — Wrong Kafka Image Assumption
+================================================================================
+
+Background:
+  The original setup followed the classic Kafka architecture which requires
+  a separate Zookeeper service to manage cluster coordination and leader
+  election. The initial docker-compose.yml included both a Zookeeper container
+  and a Kafka container wired together.
+
+What Happened:
+  When using 'confluentinc/cp-kafka:latest', the container immediately crashed
+  on startup with this error:
+
+    Error: environment variable "KAFKA_PROCESS_ROLES" is not set
+
+  The 'latest' tag had silently pulled a new version of the Confluent Kafka
+  image that had switched to KRaft mode — Kafka's modern built-in consensus
+  mechanism that completely replaces Zookeeper. The image no longer expected
+  or accepted Zookeeper-based configuration.
+
+Why This Matters:
+  This is a breaking change. The old environment variables like
+  KAFKA_ZOOKEEPER_CONNECT simply no longer work in KRaft mode. The container
+  starts, reads the config, finds no KAFKA_PROCESS_ROLES, and exits
+  immediately — even though Zookeeper was running fine.
+
+Resolution:
+  Removed the Zookeeper service entirely from docker-compose.yml and replaced
+  the Kafka environment block with KRaft-specific variables:
+
+    KAFKA_NODE_ID: 1
+    KAFKA_PROCESS_ROLES: broker,controller
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+    KAFKA_CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qg"
+
+  The KAFKA_PROCESS_ROLES: broker,controller means a single Kafka node acts
+  as both the data broker and the cluster controller — perfect for local dev.
+  The KAFKA_CLUSTER_ID must be a stable base64-encoded UUID. If you change it
+  between restarts without wiping the volume, Kafka will refuse to start
+  because the stored ID on disk won't match.
+
+Lesson:
+  Never use ':latest' tags for infrastructure images in any environment.
+  Pin to a specific version like 'confluentinc/cp-kafka:7.6.0'. The 'latest'
+  tag is a moving target that can silently introduce breaking changes every
+  time Docker pulls a fresh copy.
+
+
+================================================================================
+ISSUE 2: Kafka Data Volume Conflict on Restart
+================================================================================
+
+What Happened:
+  After switching to KRaft mode and setting a KAFKA_CLUSTER_ID, Kafka would
+  sometimes refuse to start after a 'docker compose down' and 'docker compose
+  up' cycle. The logs showed cluster ID mismatch errors. The producer showed:
+
+    Connection refused to kafka:29092
+
+  even though the container appeared to be running.
+
+Root Cause:
+  Docker volumes persist data between container restarts. When Kafka first
+  starts, it writes the cluster ID to its data volume. On subsequent starts,
+  it reads that stored ID and compares it to KAFKA_CLUSTER_ID in the
+  environment. If they differ — which can happen if you change the compose
+  file or the volume is from a previous experiment — Kafka aborts startup
+  silently. The container shows as running but never binds to any ports.
+
+Resolution:
+  Use 'docker compose down -v' instead of just 'docker compose down'.
+  The -v flag deletes all associated volumes, forcing Kafka to initialize
+  completely fresh on next startup. This is safe in development since you
+  are not storing anything permanently in Kafka that you can't recreate.
+
+    docker compose down -v
+    docker compose up -d
+
+
+================================================================================
+ISSUE 3: Docker Network Isolation — Containers Could Not See Each Other
+================================================================================
+
+What Happened:
+  Even after Kafka was running, the Flink SQL client returned:
+
+    curl: (6) Could not resolve host: kafka
+
+  And Flink queries returned:
+
+    No resolvable bootstrap urls given in bootstrap.servers
+
+Root Cause:
+  Docker creates a separate bridge network for each 'docker compose' project.
+  The project name is derived from the folder name where docker-compose.yml
+  lives. If you run 'docker compose up' from different directories, or if you
+  have leftover containers from previous runs, Docker may create multiple
+  networks with names like 'infra_default' and 'infra_wiki-network'.
+
+  Containers on different networks cannot resolve each other by hostname.
+  When Flink tried to reach 'kafka', Docker's internal DNS looked for a
+  container named 'kafka' on Flink's network — and found nothing.
+
+  Confirmed by running:
+    docker inspect infra-kafka-1 --format "{{json .NetworkSettings.Networks}}"
+  Which showed Kafka had an empty IPAddress field — it was registered on
+  the network but had no IP, meaning it had crashed before fully connecting.
+
+Resolution Part 1 — Explicit named network:
+  Added a named network to docker-compose.yml and attached every service to it:
+
+    networks:
+      wiki-network:
+        driver: bridge
+
+  And on each service:
+    networks:
+      - wiki-network
+
+  This ensures all containers always end up on the same network regardless
+  of how Docker names the default network.
+
+Resolution Part 2 — Always run from the same directory:
+  Always run 'docker compose' commands from inside the 'infra/' folder.
+  Running from a different directory creates a different project name and
+  therefore a different network, even if the compose file is the same.
+
+Note on the final working config:
+  The network blocks were eventually commented out in the final
+  docker-compose.yml because when all services are defined in the same
+  compose file, Docker automatically puts them on a shared default network.
+  The explicit network is only strictly necessary when services are split
+  across multiple compose files. However, defining it explicitly is still
+  considered best practice for clarity and reliability.
+
+
+================================================================================
+ISSUE 4: Wrong Bootstrap Server Address in Flink SQL
+================================================================================
+
+What Happened:
+  After creating the wiki_stream table in Flink SQL with the CREATE TABLE
+  statement, running any SELECT query returned:
+
+    No resolvable bootstrap urls given in bootstrap.servers
+
+Root Cause:
+  The CREATE TABLE statement used 'localhost:9092' as the bootstrap server.
+  'localhost' inside a Docker container resolves to that container's own
+  loopback interface — not the host machine, and not other containers.
+  So Flink was trying to connect to a Kafka broker running on itself,
+  which of course does not exist.
+
+Resolution:
+  Changed the bootstrap server in the Flink CREATE TABLE statement from
+  'localhost:9092' to 'kafka:29092'.
+
+  The rule is:
+    localhost:9092    — use this from your laptop (outside Docker)
+    kafka:29092       — use this from inside any Docker container
+
+  Port 9092 is the externally-mapped port for your laptop.
+  Port 29092 is the internal listener that only containers can reach.
+  Both point to the same Kafka broker, just through different network paths.
+
+  This same fix also applies to the Python producer. The producer uses
+  os.getenv('KAFKA_BROKER', 'kafka:29092') so that:
+  - When running inside Docker: uses kafka:29092 (from environment variable)
+  - When running directly on laptop: falls back to localhost:9092 (default)
+
+
+================================================================================
+ISSUE 5: Zookeeper Healthcheck Missing — Kafka Dependency Never Satisfied
+================================================================================
+
+What Happened:
+  Even after adding the healthcheck condition to Kafka's depends_on:
+
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+
+  Docker returned:
+
+    dependency failed to start: container infra-zookeeper-1
+    has no healthcheck configured
+
+Root Cause:
+  The 'condition: service_healthy' instruction tells Docker to wait until
+  the dependency passes its healthcheck before starting the dependent service.
+  But this only works if the dependency actually has a healthcheck defined.
+  Zookeeper had no healthcheck block, so Docker could not evaluate its
+  health status and refused to proceed.
+
+Resolution:
+  This issue became irrelevant when Zookeeper was removed entirely in favor
+  of KRaft mode. However, the same pattern then applied to Kafka itself —
+  the python-producer needed to wait for Kafka to be fully ready before
+  attempting to connect. The fix was adding a healthcheck to Kafka:
+
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  And updating python-producer's depends_on:
+
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  The 'kafka-topics --list' command is a reliable healthcheck because it
+  actually attempts to connect to the Kafka broker and list topics. If
+  Kafka is not fully initialized, this command fails, the healthcheck
+  reports unhealthy, and the producer waits.
+
+
+================================================================================
+ISSUE 6: producer.py Not Found Inside Container
+================================================================================
+
+What Happened:
+  After building and starting the python-producer container:
+
+    python: can't open file '/app/producer.py': [Errno 2] No such file
+
+Root Cause:
+  Docker's build context defines which files are visible to the Dockerfile
+  during build. The build context was set to './' (the infra/ folder).
+  producer.py lived in the producer/ folder, which is a sibling of infra/,
+  not inside it. Docker cannot access files outside its build context —
+  the COPY command silently has nothing to copy, and the file never makes
+  it into the image.
+
+Resolution:
+  Changed the build context in docker-compose.yml to the parent folder:
+
+    python-producer:
+      build:
+        context: ../
+        dockerfile: infra/Dockerfile
+
+  Then updated the Dockerfile COPY paths to reflect the new context root:
+
+    COPY infra/requirements.txt .
+    COPY producer/producer.py .
+
+  Now Docker's build context is the project root, which can see both
+  the infra/ and producer/ folders simultaneously.
+
+
+================================================================================
+ISSUE 7: Stale Docker Image — Code Changes Not Reflected
+================================================================================
+
+What Happened:
+  producer.py was updated but the container kept exhibiting the old behavior
+  as if the changes were never made. Confirmed by running:
+
+    docker exec infra-python-producer-1 cat /app/producer.py
+
+  Which showed the old version of the code.
+
+Root Cause:
+  Docker aggressively caches build layers. When you run 'docker compose build',
+  Docker checks if the inputs to each layer have changed. If the COPY
+  instruction's source files appear unchanged from Docker's perspective
+  (based on checksums and timestamps), it reuses the cached layer and never
+  copies the new version of the file into the image.
+
+  This means the image running in the container is the old one, and no amount
+  of 'docker compose restart' will fix it — restart just reruns the old image.
+
+Resolution:
+  Always use --no-cache when rebuilding after code changes:
+
+    docker compose build --no-cache python-producer
+    docker compose up -d python-producer
+
+  The --no-cache flag forces Docker to re-execute every layer from scratch,
+  including the COPY instruction that brings in the updated producer.py.
+
+  You can rebuild only the affected service (python-producer) rather than
+  all services to save time.
+
+
+================================================================================
+ISSUE 8: SSEClient Object Not Iterable
+================================================================================
+
+What Happened:
+  Producer logs showed a repeating error:
+
+    Stream dropped: 'SSEClient' object is not iterable. Reconnecting in 5s...
+
+Root Cause:
+  The sseclient-py library's SSEClient class does not accept a URL string
+  as its argument. It expects a requests Response object with streaming
+  enabled. Passing the URL directly caused the SSEClient to be constructed
+  incorrectly, resulting in an object that could not be iterated.
+
+Resolution Attempt 1:
+  Passed a requests Response object instead of a URL string:
+
+    response = requests.get(url, stream=True)
+    for event in SSEClient(response):
+
+  This fixed the constructor issue but different versions of sseclient-py
+  handle iteration differently. Some require calling .events() explicitly.
+
+Resolution Attempt 2:
+  Tried SSEClient(response).events() — still failed due to library
+  version behavior inconsistencies.
+
+Final Resolution:
+  Removed sseclient-py entirely. The SSE format is simple enough to parse
+  manually using requests' built-in streaming:
+
+    response = requests.get(url, stream=True, timeout=(10, None))
+    for line in response.iter_lines():
+        if line:
+            decoded = line.decode('utf-8')
+            if decoded.startswith('data:'):
+                data = decoded[5:].strip()
+                process_event(json.loads(data))
+
+  SSE is just HTTP with a specific line format. Each event is a block of
+  lines starting with 'data:'. Parsing it directly eliminates the library
+  dependency entirely and is more transparent and debuggable.
+
+  sseclient-py was removed from requirements.txt.
+
+
+================================================================================
+ISSUE 9: requests Timeout Killing the Stream Every 30 Seconds
+================================================================================
+
+What Happened:
+  The producer would connect, receive a few events, then reconnect every
+  ~30 seconds. The stream appeared to drop frequently.
+
+Root Cause:
+  The requests.get() call had timeout=30 set as a single integer. In
+  requests, a single integer timeout applies to both the connection phase
+  AND the read phase. The Wikipedia SSE stream has natural pauses between
+  events — sometimes a few seconds pass with no new edits. After 30 seconds
+  of no new data arriving on the socket, requests raised a ReadTimeout
+  exception, triggering the reconnect loop.
+
+Resolution:
+  Changed to a tuple timeout: timeout=(10, None)
+
+  The tuple format in requests means:
+    First value  (10)   — connection timeout in seconds
+    Second value (None) — read timeout, None means wait forever
+
+  This keeps the connection alive indefinitely once established, while
+  still failing fast (10 seconds) if the initial connection cannot be made.
+
+
+================================================================================
+ISSUE 10: No Output in Docker Logs — Python Stdout Buffering
+================================================================================
+
+What Happened:
+  After fixing all connection issues, the producer container showed:
+
+    docker logs infra-python-producer-1 --follow
+    Connecting to Wikipedia stream → Kafka(kafka:29092)
+    [nothing else]
+
+  The exit code was 0 (healthy) but no Wikipedia edits appeared in the logs
+  despite the stream being connected.
+
+Root Cause:
+  Python buffers stdout by default for performance reasons. In a terminal,
+  Python detects it's connected to a TTY and flushes after every print().
+  Inside a Docker container, stdout is a pipe, not a TTY. Python detects
+  this and switches to block buffering — it accumulates output in an
+  internal buffer (typically 8KB) before flushing to the container log.
+  With events arriving one at a time, the buffer never fills, so nothing
+  ever appears in 'docker logs'.
+
+Resolution:
+  Added PYTHONUNBUFFERED=1 as an environment variable in docker-compose.yml:
+
+    environment:
+      KAFKA_BROKER: kafka:29092
+      PYTHONUNBUFFERED: "1"
+
+  This environment variable tells Python to skip buffering entirely and
+  flush stdout immediately after every write, equivalent to running
+  Python with the -u flag. Output appears in docker logs in real time.
+
+
+================================================================================
+ISSUE 11: Wikimedia Blocking Requests — Missing User-Agent Header
+================================================================================
+
+What Happened:
+  After resolving the buffering issue and seeing actual log output, the
+  only line visible was:
+
+    Please set a user-agent and respect our robot policy
+    https://w.wiki/4wJS. See also https://phabricator.wikimedia.org/T400119.
+
+  No actual Wikipedia events followed.
+
+Root Cause:
+  Wikimedia's SSE endpoint requires all clients to identify themselves via
+  an HTTP User-Agent header. Requests without a User-Agent (or with the
+  default 'python-requests/x.x.x' agent) are rejected with this message.
+  The connection succeeds but Wikimedia immediately sends the policy message
+  and closes the stream.
+
+Resolution:
+  Added a descriptive User-Agent header to the requests.get() call:
+
+    headers={
+        'User-Agent': 'WikiStreamProject/1.0 (ragav-learning-project; kafka-flink-pipeline)'
+    }
+
+  After this change, the stream opened successfully and Wikipedia edits
+  started flowing immediately.
+
+
+================================================================================
+ISSUE 12: confluent-kafka Version Does Not Exist
+================================================================================
+
+What Happened:
+  Docker build failed during pip install with a package not found error.
+
+Root Cause:
+  requirements.txt specified 'confluent-kafka==2.13.0' which does not exist.
+  The version number was incorrectly typed. The actual latest version at
+  the time was 2.3.0.
+
+Resolution:
+  Corrected the version in requirements.txt to 'confluent-kafka==2.3.0'.
+
+  Note: This version still appears as 2.13.0 in the current requirements.txt
+  in the project. If the build is working despite this, it means pip is
+  either ignoring the version pin or the Docker layer is cached from a
+  previous successful build. This should be corrected to '==2.3.0' to
+  ensure reproducible builds.
+
+
+================================================================================
+ISSUE 13: Kafka Partition Key Set to User Instead of Page Title
+================================================================================
+
+What Happened:
+  This was not an error that caused a crash — it was a silent architectural
+  mistake that would have caused incorrect results in Phase 1.
+
+Root Cause:
+  The original producer used the editor's username as the Kafka partition key:
+    key=user.encode('utf-8')
+
+  Kafka routes all messages with the same key to the same partition.
+  Using the username means all edits by a specific user go to the same
+  partition, but edits to the same *page* by different users get scattered
+  across different partitions.
+
+  In Phase 1, Flink's Edit War detector needs to count how many times the
+  same page was edited within a time window. Flink's stateful operators
+  process each partition independently. If edits to "Gaza Strip" by five
+  different users land on five different partitions, Flink sees each
+  partition getting one edit and never detects the edit war.
+
+Resolution:
+  Changed the partition key to the page title:
+    key=title.encode('utf-8')
+
+  Now all edits to the same page always land on the same partition,
+  guaranteeing that Flink's stateful window sees the complete edit history
+  for each page.
+
+  Healthcare parallel: all events for the same patient_id must share a
+  partition so a stateful stream processor can correctly compute that
+  patient's complete event sequence without missing records.
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================

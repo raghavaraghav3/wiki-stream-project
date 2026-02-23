@@ -55,6 +55,10 @@ services:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+      - AWS_DEFAULT_REGION=us-east-1
 
   taskmanager:
     build:
@@ -67,7 +71,11 @@ services:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
-        taskmanager.numberOfTaskSlots: 2
+        taskmanager.numberOfTaskSlots: 4
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+      - AWS_DEFAULT_REGION=us-east-1
 
   analytics:
     build:
@@ -76,17 +84,65 @@ services:
     depends_on:
       - jobmanager
       - kafka-init
+      - nessie
+      - minio-init
     command: >
       /bin/sh -c "
-      echo 'Waiting for jobmanager...' &&
       sleep 15 &&
-      /opt/flink/bin/flink run
-      --jobmanager jobmanager:8081
-      --python /analytics/processor.py
+      /opt/flink/bin/flink run --jobmanager jobmanager:8081 --python /analytics/processor.py &
+      sleep 10 &&
+      /opt/flink/bin/flink run --jobmanager jobmanager:8081 --python /analytics/iceberg_sink.py
       "
     environment:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+      - AWS_DEFAULT_REGION=us-east-1
     volumes:
       - ../analytics:/analytics
+
+  minio:
+    image: minio/minio:latest
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - minio-data:/data
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "mc alias set local http://minio:9000 minioadmin minioadmin &&
+      mc mb --ignore-existing local/warehouse &&
+      echo 'MinIO bucket created.'"
+
+  nessie:
+    image: projectnessie/nessie:latest
+    ports:
+      - "19120:19120"
+    environment:
+      - QUARKUS_PROFILE=prod
+      - NESSIE_VERSION_STORE_TYPE=ROCKSDB
+      - NESSIE_VERSION_STORE_PERSIST_ROCKS_DB_PATH=/nessie-data
+    volumes:
+      - nessie-data:/nessie-data
+
+volumes:
+  minio-data:
+  nessie-data:

@@ -51,7 +51,7 @@ def run_wiki_analytics():
                                   HOP(TABLE wiki_stream, DESCRIPTOR(ts), INTERVAL '5' SECONDS, INTERVAL '1' MINUTES)
                                )
                           GROUP BY title, window_start, window_end
-                          HAVING COUNT(*) > 5
+                          HAVING COUNT(*) > 1
                           """).wait()
 
 if __name__ == '__main__':

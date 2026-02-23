@@ -1,0 +1,303 @@
+================================================================================
+WIKIPEDIA INTELLIGENCE PIPELINE — PHASE 2 DETAILED SUMMARY
+Iceberg Lakehouse: MinIO + Nessie + Apache Iceberg + Flink
+================================================================================
+
+--------------------------------------------------------------------------------
+OVERVIEW
+--------------------------------------------------------------------------------
+Phase 2 added a persistent lakehouse storage layer to the pipeline. Raw Wikipedia
+edits flowing through Kafka are now written to Apache Iceberg tables stored on
+MinIO (local S3-compatible object storage), cataloged via Nessie (Git-like data
+versioning). This mirrors exactly how production data lakes are built at companies
+like Netflix, Apple, and Airbnb.
+
+--------------------------------------------------------------------------------
+PIPELINE FLOW (END TO END AFTER PHASE 2)
+--------------------------------------------------------------------------------
+
+  Wikipedia SSE Feed
+        ↓
+  Python Producer (producer.py)
+        ↓
+  Kafka Topic: wiki-edits
+        ↓  (two parallel Flink jobs reading from same topic)
+        ├──→ Flink Job 1: Edit War Detector (processor.py)
+        │         ↓
+        │    Kafka Topic: wiki-alerts
+        │
+        └──→ Flink Job 2: Iceberg Sink (iceberg_sink.py)
+                  ↓
+             Nessie Catalog (table registry + versioning)
+                  ↓
+             Apache Iceberg Table: nessie_catalog.wiki.raw_edits
+                  ↓
+             MinIO (s3://warehouse/wiki/raw_edits/data/)
+             Parquet files, partitioned by server_name
+
+--------------------------------------------------------------------------------
+NEW TECH STACK ADDED IN PHASE 2
+--------------------------------------------------------------------------------
+
+1. MINIO
+   - What: S3-compatible local object storage
+   - Why: Free local development substitute for GCS/S3. Zero code change
+           needed to migrate — just swap credentials and endpoint.
+   - Ports: 9000 (API), 9001 (Web Console)
+   - Credentials: minioadmin / minioadmin
+   - Bucket: warehouse
+   - Docker image: minio/minio:latest
+
+2. APACHE ICEBERG (via iceberg-flink-runtime-1.20)
+   - What: Open table format for huge analytic datasets on object storage
+   - Why: Provides ACID transactions, schema evolution, partition evolution,
+           time travel queries, and hidden partitioning on top of raw Parquet files
+   - Version: 1.8.1 (iceberg-flink-runtime-1.20-1.8.1.jar)
+   - Key features used:
+       * Parquet file format
+       * Partitioning by server_name (language)
+       * IcebergFilesCommitter (checkpoint-driven commits)
+       * S3FileIO for writing to MinIO
+
+3. NESSIE CATALOG
+   - What: Git-like catalog for Iceberg tables (branches, commits, tags, merges)
+   - Why: Enables data versioning — run a pipeline on a branch, validate,
+           merge to main without affecting live queries. Foundation for safe
+           schema evolution and HIPAA-grade audit trails.
+   - Port: 19120
+   - Storage backend: RocksDB (persistent across restarts)
+   - Docker image: projectnessie/nessie:latest
+   - API endpoint: http://nessie:19120/api/v1
+
+4. NEW JARS ADDED TO FLINK IMAGE
+   - iceberg-flink-runtime-1.20-1.8.1.jar     (Iceberg + Nessie bundled)
+   - flink-s3-fs-hadoop-1.20.1.jar            (S3 filesystem support)
+   - flink-shaded-hadoop-2-uber-2.8.3-10.0.jar (Hadoop classes for catalog)
+   - iceberg-aws-bundle-1.8.1.jar             (AWS SDK v2 for S3FileIO)
+
+--------------------------------------------------------------------------------
+NEW FILES CREATED IN PHASE 2
+--------------------------------------------------------------------------------
+
+analytics/iceberg_sink.py
+  - PyFlink job that reads from Kafka wiki-edits topic
+  - Creates Nessie catalog pointing at MinIO warehouse
+  - Creates wiki database and raw_edits Iceberg table if not exists
+  - Writes all raw edits to Iceberg, partitioned by server_name
+  - Checkpointing enabled every 60 seconds (required for Iceberg commits)
+
+--------------------------------------------------------------------------------
+KEY CONFIGURATION
+--------------------------------------------------------------------------------
+
+Catalog DDL (inside iceberg_sink.py):
+  CREATE CATALOG nessie_catalog WITH (
+      'type'                 = 'iceberg',
+      'catalog-impl'         = 'org.apache.iceberg.nessie.NessieCatalog',
+      'uri'                  = 'http://nessie:19120/api/v1',
+      'ref'                  = 'main',
+      'warehouse'            = 's3://warehouse/',
+      'io-impl'              = 'org.apache.iceberg.aws.s3.S3FileIO',
+      's3.endpoint'          = 'http://minio:9000',
+      's3.access-key-id'     = 'minioadmin',
+      's3.secret-access-key' = 'minioadmin',
+      's3.path-style-access' = 'true',
+      'client.region'        = 'us-east-1'
+  )
+
+Kafka Source DDL:
+  - topic: wiki-edits
+  - bootstrap.servers: kafka:29092
+  - group.id: iceberg-sink-group
+  - startup mode: latest-offset
+  - format: json with ignore-parse-errors
+
+Iceberg Sink Table:
+  - columns: user, title, bot, server_name, comment, ingest_time
+  - partitioned by: server_name (one folder per Wikipedia language)
+
+Checkpointing:
+  - Enabled via StreamTableEnvironment (not TableEnvironment)
+  - Interval: 60 seconds
+  - Mode: default (at-least-once)
+
+Nessie docker-compose config:
+  environment:
+    - QUARKUS_PROFILE=prod
+    - NESSIE_VERSION_STORE_TYPE=ROCKSDB
+    - NESSIE_VERSION_STORE_PERSIST_ROCKS_DB_PATH=/nessie-data
+  volumes:
+    - nessie-data:/nessie-data
+
+--------------------------------------------------------------------------------
+ISSUES FACED AND HOW EACH WAS FIXED
+--------------------------------------------------------------------------------
+
+ISSUE 1: Docker build failed — DNS resolution failure during wget
+  Error:   "Temporary failure in name resolution" for repo.maven.apache.org
+  Cause:   Docker Desktop's internal DNS was not resolving external hostnames
+  Fix:     Added public DNS in Docker Desktop Settings → Docker Engine:
+           { "dns": ["8.8.8.8", "8.8.4.4"] }
+           Alternative: use repo1.maven.org instead of repo.maven.apache.org
+
+ISSUE 2: NoClassDefFoundError — HdfsConfiguration
+  Error:   org/apache/hadoop/hdfs/HdfsConfiguration not found
+  Cause:   Base Flink image deliberately excludes Hadoop to stay lean.
+           Iceberg's FlinkCatalogFactory needs Hadoop classes.
+  Fix:     Added flink-shaded-hadoop-2-uber-2.8.3-10.0.jar to Dockerfile
+
+ISSUE 3: NoClassDefFoundError — SdkException (AWS SDK)
+  Error:   software/amazon/awssdk/core/exception/SdkException not found
+  Cause:   S3FileIO needs AWS SDK v2 classes to connect to MinIO
+  Fix:     Added iceberg-aws-bundle-1.8.1.jar to Dockerfile
+
+ISSUE 4: Unable to load region from AWS providers chain
+  Error:   AWS SDK requires region even for MinIO (non-AWS S3)
+  Cause:   DefaultAwsRegionProviderChain found no region config anywhere
+  Fix 1:   Added environment variables to analytics and taskmanager services:
+           AWS_REGION=us-east-1
+           AWS_DEFAULT_REGION=us-east-1
+  Fix 2:   Added 'client.region' = 'us-east-1' to catalog DDL properties
+           (more robust — config travels with the job, not the host env)
+
+ISSUE 5: pip install hash mismatch
+  Error:   Hash mismatch for apache-flink-libraries during pip install
+  Cause:   Unpinned pip install pulled apache-flink 2.2.0 instead of 1.20.1,
+           which mismatched the Flink cluster version
+  Fix:     Changed Dockerfile to: pip3 install apache-flink==1.20.1
+
+ISSUE 6: NoResourceAvailableException — not enough task slots
+  Error:   Could not acquire the minimum required resources
+  Cause:   taskmanager.numberOfTaskSlots was set to 2. Edit War detector
+           took both slots before the Iceberg sink could claim one.
+           On restart, stale jobs still held slots.
+  Fix:     Increased numberOfTaskSlots to 4 in docker-compose.yml taskmanager
+           Added startup delay between job submissions:
+           processor.py submitted first, then sleep 10, then iceberg_sink.py
+
+ISSUE 7: 0 records flowing — TableEnvironment vs StreamTableEnvironment
+  Error:   Job running but Records Received = 0 at Kafka source
+  Cause:   Used TableEnvironment.create(settings) instead of
+           StreamTableEnvironment.create(env). The checkpointing config
+           set on StreamExecutionEnvironment was not applied to the table
+           job because they were separate, unlinked execution contexts.
+  Fix:     Changed to:
+           env = StreamExecutionEnvironment.get_execution_environment()
+           env.enable_checkpointing(60000)
+           table_env = StreamTableEnvironment.create(env)
+           Now both share the same execution context and checkpointing applies.
+
+ISSUE 8: Data in MinIO but only metadata, no Parquet files
+  Error:   warehouse/wiki/ showed 8 UUID folders, all containing only metadata/
+  Cause:   Nessie was configured with IN_MEMORY store (default). Every
+           docker compose down wiped Nessie's memory. On restart, Nessie
+           treated raw_edits as a brand new table and created a new UUID path.
+           After 8 restarts there were 8 orphaned metadata-only UUID folders.
+           The 787KB of "data" was just metadata JSON files spread across them.
+  Fix:     Changed Nessie to use RocksDB persistent storage:
+           NESSIE_VERSION_STORE_TYPE=ROCKSDB
+           NESSIE_VERSION_STORE_PERSIST_ROCKS_DB_PATH=/nessie-data
+           Added named Docker volume: nessie-data
+           Now Nessie remembers the table across restarts, always writing
+           to the same stable path.
+
+ISSUE 9: iceberg_sink.py crashing analytics container on failure
+  Error:   Container exiting after Flink job failure, not restarting cleanly
+  Cause:   .wait() on the INSERT statement propagates job failure as Python
+           exception, which exits the script with code 1
+  Context: This is expected behavior for streaming jobs — when the job fails
+           the Python driver exits. Docker restarts the container which
+           resubmits both jobs. The real fix is to solve the underlying job
+           failure (Issues 4-8 above).
+
+--------------------------------------------------------------------------------
+VERIFICATION COMMANDS
+--------------------------------------------------------------------------------
+
+Check both jobs running in Flink UI:
+  http://localhost:8081 → Running Jobs (should show 2 jobs)
+
+Check Iceberg job details:
+  Click "insert-into_nessie_catalog.wiki.raw_edits" → Checkpoints tab
+  Should show: Triggered > 0, Completed > 0, Failed = 0
+
+Check data in MinIO:
+  http://localhost:9001 (minioadmin / minioadmin)
+  Navigate: warehouse → wiki → raw_edits → data
+  Should show folders like: server_name=en.wikipedia.org/
+
+Check container health:
+  docker ps  (all green except kafka-init and minio-init which exit cleanly)
+
+Check analytics logs:
+  docker logs infra-analytics-1 --tail 50
+
+Reset consumer group offsets (if needed):
+  docker exec infra-kafka-1 kafka-consumer-groups \
+    --bootstrap-server kafka:29092 \
+    --group iceberg-sink-group \
+    --reset-offsets --to-earliest \
+    --topic wiki-edits --execute
+
+--------------------------------------------------------------------------------
+GCS MIGRATION PATH (when moving to production)
+--------------------------------------------------------------------------------
+Only the catalog configuration changes in iceberg_sink.py.
+Replace:
+  's3.endpoint'          = 'http://minio:9000'
+  's3.access-key-id'     = 'minioadmin'
+  's3.secret-access-key' = 'minioadmin'
+  's3.path-style-access' = 'true'
+  'warehouse'            = 's3://warehouse/'
+  'io-impl'              = 'org.apache.iceberg.aws.s3.S3FileIO'
+
+With:
+  'warehouse'            = 'gs://your-bucket/warehouse/'
+  'io-impl'              = 'org.apache.iceberg.gcp.gcs.GCSFileIO'
+  'gcs.project-id'       = 'your-gcp-project-id'
+  'gcs.service-account-key-file' = '/secrets/gcs-key.json'
+
+Remove MinIO and minio-init from docker-compose.yml.
+Mount GCS service account key as Docker volume.
+
+--------------------------------------------------------------------------------
+INTERVIEW TALKING POINTS
+--------------------------------------------------------------------------------
+
+On Iceberg + Nessie architecture:
+  "I used Nessie as the Iceberg catalog because it gives Git semantics for
+  data — branches, commits, tags. In production this means you can run a
+  pipeline on a branch, validate the output, and merge to main without
+  affecting live queries. It's also the foundation for HIPAA audit trails
+  since every commit is logged with a timestamp."
+
+On JAR dependency management:
+  "The trickiest part was aligning JAR versions across the stack. Flink 1.20.1
+  cluster required matching PyFlink 1.20.1, Iceberg runtime 1.20, and
+  compatible connector versions. The base Flink image deliberately excludes
+  Hadoop to stay lean, so I had to add flink-shaded-hadoop-2-uber for the
+  classes Iceberg's catalog factory needs at runtime."
+
+On MinIO to GCS portability:
+  "I developed locally with MinIO at zero cost, but the same Iceberg code
+  works on GCS by swapping just the catalog configuration — warehouse path
+  and credentials. This is exactly the portability story that makes
+  Iceberg + Nessie the standard at Netflix and Apple."
+
+On checkpointing and exactly-once delivery:
+  "Iceberg only commits data files on Flink checkpoints, not record by record.
+  This gives you exactly-once semantics end to end — Kafka offset commits
+  and Iceberg file commits are atomically coordinated through the checkpoint
+  barrier. Without this, you'd get partial writes on failure."
+
+On the StreamTableEnvironment vs TableEnvironment lesson:
+  "One subtle bug I debugged was that checkpointing config set on
+  StreamExecutionEnvironment wasn't applying to my table job because I had
+  created TableEnvironment independently. Switching to StreamTableEnvironment
+  wrapping the StreamEnv linked them into the same execution context. This
+  kind of cross-layer interaction between the DataStream and Table APIs is
+  important to understand for production Flink deployments."
+
+================================================================================
+END OF PHASE 2 SUMMARY
+================================================================================
